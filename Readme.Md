@@ -45,7 +45,7 @@ Set a Shortcut for the Service:
 Click the Shortcuts tab.
 In the left-hand list, select Services.
 Scroll down to find the name of the Automator service you just created (e.g., Open in BBEdit via SFTP).
-Click on the right-hand side of the service name and assign a shortcut key (e.g., Cmd + O).
+Click on the right-hand side of the service name and assign a shortcut key (e.g., Cmd + ctrl +s ).
 Test the Shortcut:
 
 Select some text that matches the pattern in your Python script (e.g., [root@netbox2 (192.168.4.101) ~] cat .ssh/authorized_keys).
