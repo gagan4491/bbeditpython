@@ -1,100 +1,274 @@
+
 #!/usr/bin/python3
 
 import re
+import sys
+import shlex
+import ipaddress
+import posixpath
 import subprocess
-import argparse
+
+from urllib.parse import quote
 
 
-def check_host_key(ip_address):
+BBEDIT = "/Applications/BBEdit.app/Contents/Helpers/bbedit_tool"
+
+SUPPORTED_COMMANDS = {
+    "cat", "nano", "vi", "vim", "nvim",
+    "view", "less", "more", "edit", "bbedit"
+}
+
+
+def get_selected_text(arguments):
     """
-    Check if the SSH connection succeeds or fails due to a host key issue.
+    Read selected text from arguments or macOS clipboard.
     """
-    ssh_check_command = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        ip_address, "exit"
-    ]
-    try:
-        # Run the SSH command to test the connection
-        subprocess.run(ssh_check_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-        return True
-    except subprocess.CalledProcessError as e:
-        # If the error indicates a host key issue
-        if "Host key verification failed" in e.stderr.decode():
-            print(f"Host key verification failed for {ip_address}. Please check your SSH settings.")
-        else:
-            print(f"SSH connection to {ip_address} failed: {e.stderr.decode()}")
-        return False
+
+    if arguments:
+        return " ".join(arguments).strip()
+
+    return subprocess.check_output(
+        ["/usr/bin/pbpaste"],
+        text=True
+    ).strip()
 
 
-def open_bbedit_with_sftp(selected_text):
-    # Regex to capture the parts needed from the selected text
-    match = re.search(r'\[.*\(([\w\s]*([\d\.]+))\)\s+(.*?)]\s+(.*)', selected_text)
+def parse_selection(selected_text):
+    """
+    Extract username, hostname, IP, working directory
+    and command from the selected terminal text.
+    """
 
-    if match:
-        # Step 1: Extract the raw IP part which may have alphanumeric text
-        raw_captured = match.group(1).strip()  # Captures 'Qp7 10.150.2.19'
+    # Remove ANSI terminal color codes
+    selected_text = re.sub(
+        r"\x1b\[[0-?]*[ -/]*[@-~]",
+        "",
+        selected_text
+    ).strip()
 
-        # Step 2: Use regex to clean the alphanumeric text, leaving only the digits (IP address)
-        ip_address = re.sub(r'\b\w*[a-zA-Z]+\w*\b', '', raw_captured).strip()  # Captures '10.150.2.19'
+    pattern = (
+        r"^\[(?P<user>[^@\s]+)"
+        r"@(?P<hostname>[^\s]+)"
+        r"\s+\((?P<address>[^)]+)\)"
+        r"\s+(?P<cwd>[^\r\n]+?)\]"
+        r"\s*[$#]?\s*"
+        r"(?P<command>[^\r\n]+)$"
+    )
 
-        # Validate IP address format
-        if not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', ip_address):
-            print(f"Invalid IP address format: {ip_address}")
-            return
+    match = re.fullmatch(pattern, selected_text)
 
-        # Check host key and return if it fails
-        if not check_host_key(ip_address):
-            return
+    if not match:
+        raise ValueError(
+            "Invalid selection. Select the complete "
+            "terminal prompt and command."
+        )
 
-        # Step 3: Extract the file path (e.g., '/usr/local/bin')
-        file_path = match.group(3).strip()
+    user = match.group("user")
+    hostname = match.group("hostname")
+    cwd = match.group("cwd").strip()
+    command = match.group("command").strip()
 
-        # Normalize the file path by handling '~/' and standalone '~'
-        if file_path.startswith('~/'):
-            file_path = file_path.replace('~/', '/root/')
-        elif file_path == '~':
-            file_path = ''
+    # Extract IPv4 address from inside parentheses
+    ip_match = re.search(
+        r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
+        match.group("address")
+    )
 
-        # Step 4: Extract the file name (e.g., 'restartPostfix.sh')
-        file_name = match.group(4).strip()
+    if not ip_match:
+        raise ValueError("No IPv4 address found.")
 
-        # Build the full path
-        if file_path:
-            full_path = file_path + "/" + file_name
-        else:
-            full_path = file_name
+    ip = str(ipaddress.IPv4Address(ip_match.group()))
 
-        # Build the SFTP URL
-        sftp_url = f"sftp://{ip_address}/{full_path}"
+    return user, hostname, ip, cwd, command
 
-        # Execute the BBEdit command with the SFTP URL
-        bbedit_command = ["/usr/local/bin/bbedit", sftp_url]
 
-        try:
-            subprocess.run(bbedit_command, check=True)
-            print(" ")
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to open BBEdit: {e}")
+def extract_filename(command):
+    """
+    Remove supported editor commands and optional sudo.
+    Preserve the actual filename.
+    """
 
+    parts = shlex.split(command)
+
+    if parts and parts[0] == "sudo":
+        parts.pop(0)
+
+    if parts and parts[0] in SUPPORTED_COMMANDS:
+        parts.pop(0)
+
+    if parts and parts[0] == "--":
+        parts.pop(0)
+
+    if len(parts) != 1 or parts[0].startswith("-"):
+        raise ValueError(
+            "Select a command containing exactly one file path."
+        )
+
+    return parts[0]
+
+
+def get_remote_home(user, ip):
+    """
+    Detect the actual home directory on the remote server.
+    Only needed for paths containing ~.
+    """
+
+    result = subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "StrictHostKeyChecking=yes",
+            f"{user}@{ip}",
+            'printf "%s\\n" "$HOME"'
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15
+    )
+
+    home = result.stdout.strip()
+
+    if not home.startswith("/") or "\n" in home:
+        raise ValueError(
+            "Could not determine the remote home directory."
+        )
+
+    return home
+
+
+def is_home_path(path):
+    return path == "~" or path.startswith("~/")
+
+
+def expand_home(path, home):
+    """
+    Expand ~ using the remote user's home directory.
+    """
+
+    if path == "~":
+        return home
+
+    if path.startswith("~/"):
+        return posixpath.join(home, path[2:])
+
+    return path
+
+
+def resolve_file_path(user, ip, cwd, filename):
+    """
+    Resolve absolute, relative and home-directory paths.
+    """
+
+    # Case 1: Absolute filename
+    if filename.startswith("/"):
+        full_path = filename
+
+    # Case 2: Filename relative to the remote home
+    elif is_home_path(filename):
+        home = get_remote_home(user, ip)
+        full_path = expand_home(filename, home)
+
+    # Case 3: Filename relative to current directory
     else:
-        print("Invalid selection. Could not parse IP and file path.")
+        if filename.startswith("~"):
+            raise ValueError("Named-user ~ paths are not supported.")
+
+        if is_home_path(cwd):
+            home = get_remote_home(user, ip)
+            cwd = expand_home(cwd, home)
+
+        if not cwd.startswith("/"):
+            raise ValueError("Invalid remote working directory.")
+
+        full_path = posixpath.join(cwd, filename)
+
+    # Normalize duplicate slashes, ./ and ../
+    full_path = posixpath.normpath(
+        "/" + full_path.lstrip("/")
+    )
+
+    return full_path
+
+
+def open_bbedit_with_sftp(selected_text, dry_run=False):
+
+    user, hostname, ip, cwd, command = parse_selection(
+        selected_text
+    )
+
+    filename = extract_filename(command)
+
+    full_path = resolve_file_path(
+        user,
+        ip,
+        cwd,
+        filename
+    )
+
+    # Encode spaces and special characters in the URL
+    encoded_path = quote(full_path, safe="/")
+    encoded_user = quote(user, safe="")
+
+    # Double slash indicates an absolute remote path
+    sftp_url = (
+        f"sftp://{encoded_user}@{ip}/{encoded_path}"
+    )
+
+    print("=" * 65)
+    print("BBEdit Remote File")
+    print("=" * 65)
+    print(f"Username          : {user}")
+    print(f"Hostname          : {hostname}")
+    print(f"IP Address        : {ip}")
+    print(f"Current Directory : {cwd}")
+    print(f"Command           : {command}")
+    print(f"Filename          : {filename}")
+    print(f"Full Remote Path  : {full_path}")
+    print(f"SFTP URL          : {sftp_url}")
+    print("=" * 65)
+
+    if dry_run:
+        print("DRY RUN: BBEdit was not opened.")
+        return
+
+    subprocess.run(
+        [BBEDIT, sftp_url],
+        check=True
+    )
+
+
+def main():
+
+    try:
+        arguments = sys.argv[1:]
+
+        dry_run = bool(
+            arguments and arguments[0] == "--dry-run"
+        )
+
+        if dry_run:
+            arguments.pop(0)
+
+        selected_text = get_selected_text(arguments)
+
+        if not selected_text:
+            raise ValueError("No text selected.")
+
+        open_bbedit_with_sftp(
+            selected_text,
+            dry_run=dry_run
+        )
+
+    except subprocess.CalledProcessError as error:
+        print(f"ERROR: {error.stderr or error}")
+        sys.exit(1)
+
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"ERROR: {error}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    # Argument parser to pass selected text
-    parser = argparse.ArgumentParser(description="Open a file in BBEdit via SFTP.")
-    parser.add_argument('selected_text', nargs='?', default=None,
-                        help='The selected text to extract the IP and file path from')
-    args = parser.parse_args()
-
-    if args.selected_text:
-        selected_text = args.selected_text
-
-        # Cleaning up unwanted commands from the selected text
-        final = re.sub(r'\b(cat|nano|sudo)\b', '', selected_text).strip()
-
-        # Call the function with cleaned-up selected text
-        open_bbedit_with_sftp(final)
+    main()
