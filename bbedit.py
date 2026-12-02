@@ -1,6 +1,6 @@
-
 #!/usr/bin/python3
 
+import os
 import re
 import sys
 import shlex
@@ -113,12 +113,17 @@ def get_remote_home(user, ip):
     Only needed for paths containing ~.
     """
 
+    host_key_checking = os.environ.get("BBEDIT_STRICT_HOST_KEY_CHECKING", "yes")
+    if host_key_checking not in {"yes", "accept-new"}:
+        raise ValueError("BBEDIT_STRICT_HOST_KEY_CHECKING must be yes or accept-new.")
+
     result = subprocess.run(
         [
             "/usr/bin/ssh",
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
-            "-o", "StrictHostKeyChecking=yes",
+            "-o", f"StrictHostKeyChecking={host_key_checking}",
+            "--",
             f"{user}@{ip}",
             'printf "%s\\n" "$HOME"'
         ],
@@ -151,7 +156,7 @@ def expand_home(path, home):
         return home
 
     if path.startswith("~/"):
-        return posixpath.join(home, path[2:])
+        return posixpath.join(home, path[2:].lstrip("/"))
 
     return path
 
